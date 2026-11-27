@@ -28,6 +28,13 @@ labels/*.parquet
 .vscode/
 .idea/
 
+
+# Checkpoints / run outputs (keep local or share separately)
+runs/
+*.pt
+artifacts/
+
+
 # OS
 .DS_Store
 Thumbs.db

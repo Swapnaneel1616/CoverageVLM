@@ -10,7 +10,29 @@ Given a city building map from [RadioMapSeer](https://radiomapseer.github.io/), 
 
 ## Repo status
 
-Scaffold + plan in progress. See `Plan.md` for architecture and phases.
+Lab notebooks + HPC full trainer ready. See `Plan.md` for architecture.
+
+### Demo notebooks (keep)
+- `test.ipynb` — VLM agent / refine loop lab
+- `train_unet.ipynb` — local UNet experiment notebook
+
+### HPC full training
+Single script (full dataset, no subset):
+
+```bash
+python train_unet_hpc.py \
+  --data-root /path/to/RadioMapSeer \
+  --output-dir /path/to/runs/full_unet_v1 \
+  --epochs 50 \
+  --batch-size 16 \
+  --base-ch 32 \
+  --num-workers 4
+```
+
+Optional: copy existing `labels/` into `--output-dir/labels/` first to skip label rebuild.  
+Use `--skip-eval` to train only (eval ranking is slow).
+
+Outputs in `--output-dir`: `unet_best.pt`, `unet_last.pt`, `history.json`, `labels/`.
 
 ## Dataset (not in this repo)
 
