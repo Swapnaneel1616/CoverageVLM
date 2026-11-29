@@ -18,3 +18,6 @@ train:
 api:
   host: 0.0.0.0
   port: 8000
+explain:
+  default_model: gpt-6-luna
+  vision_model: gpt-6.1-terra

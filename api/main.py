@@ -1,5 +1,5 @@
 """
-Step 2 — CoverageVLM FastAPI.
+CoverageVLM FastAPI (Steps 2 + 4).
 
 Run from project root:
   uvicorn api.main:app --reload --port 8000
@@ -10,13 +10,14 @@ Docs: http://127.0.0.1:8000/docs
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
+from api.explain import explain_coverage, explain_ready
 from api.service import service
 
 
@@ -45,6 +46,24 @@ class RankResponse(BaseModel):
     ranking: list[RankItem]
 
 
+class ExplainRequest(BaseModel):
+    map_id: int = Field(..., ge=0)
+    tx_id: int = Field(..., ge=0, le=79)
+    score_mode: Literal["hard", "continuous"] = "continuous"
+    pred_thr: float = Field(100.0, ge=0, le=255)
+    # auto → luna; strong/follow_up → terra
+    mode: Literal["auto", "default", "strong", "follow_up"] = "auto"
+    prompt: str | None = Field(
+        None,
+        description="Optional user question / refine instruction",
+    )
+    ranking: list[dict[str, Any]] | None = Field(
+        None,
+        description="Optional top-k ranking rows from /rank for context",
+    )
+    use_cache: bool = True
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     print("[api] loading Coverage UNet ...")
@@ -61,8 +80,11 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="CoverageVLM API",
-    description="Rank urban transmitter sites with the trained Coverage UNet (Step 2).",
-    version="0.2.0",
+    description=(
+        "Rank urban TX sites with Coverage UNet; explain with VLM "
+        "(gpt-6-luna / gpt-6.1-terra routing)."
+    ),
+    version="0.4.0",
     lifespan=lifespan,
 )
 
@@ -82,6 +104,7 @@ def health():
         "data_root": str(service.data_root),
         "checkpoint": str(service.checkpoint),
         "model": service.model_meta,
+        "explain": explain_ready(),
     }
 
 
@@ -142,3 +165,39 @@ def coverage(
         "X-Score-Mode": str(meta["score_mode"]),
     }
     return Response(content=png, media_type="image/png", headers=headers)
+
+
+@app.post("/explain")
+def explain(body: ExplainRequest):
+    """VLM explanation of dead zones / why this TX (Luna default, Terra if strong)."""
+    if not service.ready:
+        raise HTTPException(503, "Model not loaded — check /health")
+    try:
+        png, meta = service.coverage_png_bytes(
+            map_id=body.map_id,
+            tx_id=body.tx_id,
+            score_mode=body.score_mode,
+            pred_thr=body.pred_thr,
+        )
+        result = explain_coverage(
+            map_id=body.map_id,
+            tx_id=body.tx_id,
+            score=float(meta["score"]),
+            score_mode=str(meta["score_mode"]),
+            x=int(meta["x"]),
+            y=int(meta["y"]),
+            ranking=body.ranking,
+            png_bytes=png,
+            user_prompt=body.prompt,
+            mode=body.mode,
+            use_cache=body.use_cache,
+        )
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(503, str(e)) from e
+    except Exception as e:
+        raise HTTPException(500, str(e)) from e
+    return result

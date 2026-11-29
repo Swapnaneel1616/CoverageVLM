@@ -1,6 +1,10 @@
 # Secrets
 .env
 .env.*
+!.env.example
+
+# VLM explain cache
+.cache/
 
 # Python
 __pycache__/
