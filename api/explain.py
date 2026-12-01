@@ -42,6 +42,22 @@ Respond in JSON only with keys:
   refine_suggestion (string: optional next action or empty).
 """
 
+CHAT_SYSTEM_PROMPT = """You are CoverageVLM Chat — a tower-placement assistant.
+
+HARD SCOPE RULES (must follow):
+1. You may ONLY discuss the CURRENT prediction result provided in context:
+   this map id, ranked sites (#1,#2,…), scores, coordinates, coverage image, baselines, GT notes.
+2. If the user asks about anything else (other cities, coding, politics, general trivia,
+   unrelated radio theory, other products), refuse briefly and redirect them to ask about
+   THIS map's coverage / site choice / dead zones / refine ideas.
+3. Do NOT invent transmitter IDs, scores, or coordinates that are not in the context.
+4. Be fully explainable: say WHAT you see, WHY it matters for placement, and HOW it relates
+   to the ranked sites. Prefer short clear paragraphs or bullets.
+5. Dark blocks = buildings. Bright free space = stronger predicted signal. Numbered boxes = ranked sites.
+
+Respond as plain helpful chat text (not JSON). Keep answers under ~180 words unless the user asks for more detail.
+"""
+
 
 def _cache_key(payload: dict) -> str:
     raw = json.dumps(payload, sort_keys=True, default=str)
@@ -221,3 +237,93 @@ def explain_coverage(
     if use_cache:
         _write_cache(key, result)
     return result
+
+
+def chat_about_result(
+    *,
+    message: str,
+    plan_context: dict,
+    png_bytes: bytes | None = None,
+    history: list[dict] | None = None,
+    mode: str = "auto",
+) -> dict:
+    """Scoped multi-turn chat locked to the current plan/coverage result."""
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError(
+            "OPENAI_API_KEY not set. Add it to .env in the project root."
+        )
+
+    user_msg = (message or "").strip()
+    if not user_msg:
+        raise ValueError("message is required")
+
+    model = route_model(mode)
+    ctx = {
+        "map_id": plan_context.get("map_id"),
+        "headline": plan_context.get("headline"),
+        "sites": plan_context.get("sites") or plan_context.get("ranking") or [],
+        "baselines": plan_context.get("baselines"),
+        "gt": plan_context.get("gt"),
+        "selected_tx_id": plan_context.get("selected_tx_id"),
+        "selected_site_label": plan_context.get("selected_site_label"),
+        "score_mode": plan_context.get("score_mode"),
+    }
+    context_text = (
+        "CURRENT RESULT CONTEXT (authoritative — do not invent beyond this):\n"
+        + json.dumps(ctx, indent=2, default=str)
+    )
+
+    messages: list[dict] = [
+        {"role": "system", "content": CHAT_SYSTEM_PROMPT},
+        {"role": "system", "content": context_text},
+    ]
+    for turn in (history or [])[-6:]:
+        role = turn.get("role")
+        content = (turn.get("content") or "").strip()
+        if role in {"user", "assistant"} and content:
+            messages.append({"role": role, "content": content})
+
+    user_content: list[dict] | str
+    if png_bytes:
+        img_b64 = base64.b64encode(png_bytes).decode("ascii")
+        user_content = [
+            {"type": "text", "text": user_msg},
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,{img_b64}"},
+            },
+        ]
+    else:
+        user_content = user_msg
+    messages.append({"role": "user", "content": user_content})
+
+    client = OpenAI(api_key=api_key)
+    t0 = time.time()
+    create_kwargs = {
+        "model": model,
+        "messages": messages,
+        "max_completion_tokens": 900,
+        "reasoning_effort": "low",
+    }
+    try:
+        resp = client.chat.completions.create(**create_kwargs)
+    except Exception:
+        create_kwargs.pop("reasoning_effort", None)
+        resp = client.chat.completions.create(**create_kwargs)
+    elapsed = time.time() - t0
+    reply = (resp.choices[0].message.content or "").strip()
+    usage = None
+    if resp.usage is not None:
+        usage = {
+            "prompt_tokens": resp.usage.prompt_tokens,
+            "completion_tokens": resp.usage.completion_tokens,
+            "total_tokens": resp.usage.total_tokens,
+        }
+    return {
+        "reply": reply,
+        "model": model,
+        "elapsed_sec": round(elapsed, 2),
+        "usage": usage,
+        "scoped": True,
+    }

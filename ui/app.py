@@ -1,7 +1,7 @@
 """
-CoverageVLM Streamlit UI (Steps 3 + 4).
+CoverageVLM — Tower placement planner (user-facing UI).
 
-Requires the API:
+Requires API:
   py -m uvicorn api.main:app --port 8000
 
 Then:
@@ -16,11 +16,23 @@ import httpx
 import streamlit as st
 
 DEFAULT_API = "http://127.0.0.1:8000"
+DEMO_MAPS = [0, 1, 10, 20, 23, 42, 100]
 
 
 st.set_page_config(
-    page_title="CoverageVLM",
+    page_title="CoverageVLM — Tower planner",
     layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+st.markdown(
+    """
+    <style>
+      .block-container { padding-top: 1.2rem; padding-bottom: 2rem; max-width: 1200px; }
+      div[data-testid="stMetricValue"] { font-size: 1.35rem; }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 
@@ -40,225 +52,287 @@ def post_json(path: str, body: dict, timeout: float = 300.0):
     return r.json()
 
 
-def get_bytes(path: str, timeout: float = 120.0) -> tuple[bytes, httpx.Headers]:
+def get_bytes(path: str, timeout: float = 120.0) -> bytes:
     r = httpx.get(f"{api_base()}{path}", timeout=timeout)
     r.raise_for_status()
-    return r.content, r.headers
+    return r.content
+
+
+def ensure_health() -> dict:
+    if "health" not in st.session_state:
+        try:
+            st.session_state["health"] = get_json("/health", timeout=8.0)
+        except Exception as e:
+            st.session_state["health"] = {"ready": False, "error": str(e)}
+    return st.session_state["health"]
+
+
+def coverage_quality_label(score: float) -> str:
+    if score >= 35:
+        return "Stronger predicted coverage"
+    if score >= 25:
+        return "Moderate predicted coverage"
+    return "Limited predicted coverage"
 
 
 # ---------------------------------------------------------------------------
 # Sidebar
 # ---------------------------------------------------------------------------
 with st.sidebar:
-    st.title("CoverageVLM")
-    st.caption("Urban TX placement · UNet ranking · VLM explain")
-    st.session_state["api_base"] = st.text_input("API base URL", DEFAULT_API)
+    st.title("Tower planner")
+    st.caption("Find where to place a radio tower in a city block.")
 
-    if st.button("Check API", use_container_width=True):
-        try:
-            health = get_json("/health", timeout=10.0)
-            st.session_state["health"] = health
-        except Exception as e:
-            st.session_state["health"] = {"ready": False, "error": str(e)}
+    health = ensure_health()
+    if health.get("ready"):
+        st.success("Planner ready")
+    else:
+        st.error("Backend offline")
+        st.caption("Start API: `py -m uvicorn api.main:app --port 8000`")
+        if health.get("error"):
+            st.caption(str(health["error"])[:160])
 
-    health = st.session_state.get("health")
-    if health:
-        if health.get("ready"):
-            st.success("API ready")
-            meta = health.get("model") or {}
-            st.write(f"device: `{meta.get('device')}`")
-            if meta.get("val_l1") is not None:
-                st.write(f"val L1: `{meta['val_l1']:.4f}`")
-            ex = health.get("explain") or {}
-            if ex.get("openai_key_set"):
-                st.caption(
-                    f"VLM: `{ex.get('default_model')}` → `{ex.get('vision_model')}`"
-                )
-            else:
-                st.warning("OPENAI_API_KEY not set — explain disabled")
-        else:
-            st.error(health.get("error") or health.get("status") or "API not ready")
-
-    st.divider()
-    st.subheader("Rank settings")
-    map_id = st.number_input("Map ID", min_value=0, max_value=700, value=0, step=1)
-    top_k = st.slider("Top-K", min_value=1, max_value=20, value=5)
-    score_mode = st.selectbox("Score mode", ["continuous", "hard"], index=0)
-    pred_thr = st.number_input(
-        "Pred threshold (hard mode)",
-        min_value=0.0,
-        max_value=255.0,
-        value=100.0,
-        step=1.0,
-        disabled=(score_mode != "hard"),
+    st.subheader("1. Choose a city map")
+    map_choice = st.selectbox(
+        "City map",
+        options=DEMO_MAPS + ["Custom…"],
+        format_func=lambda m: f"Map {m}" if m != "Custom…" else m,
+        index=0,
     )
-    run_rank = st.button("Rank sites", type="primary", use_container_width=True)
+    if map_choice == "Custom…":
+        map_id = int(st.number_input("Map number", min_value=0, max_value=700, value=0))
+    else:
+        map_id = int(map_choice)
+
+    how_many = st.slider("How many site options?", min_value=1, max_value=5, value=3)
+    find = st.button("Find best tower sites", type="primary", use_container_width=True)
+
+    with st.expander("Advanced"):
+        st.session_state["api_base"] = st.text_input(
+            "API URL", st.session_state.get("api_base", DEFAULT_API)
+        )
+        if st.button("Recheck connection", use_container_width=True):
+            st.session_state.pop("health", None)
+            st.rerun()
+        score_mode = st.selectbox(
+            "Scoring",
+            ["continuous", "hard"],
+            index=0 if st.session_state.get("score_mode", "continuous") == "continuous" else 1,
+            key="score_mode",
+        )
+        detail_explain = st.checkbox(
+            "Detailed AI explanation (stronger model)",
+            value=st.session_state.get("detail_explain", False),
+            key="detail_explain",
+        )
+
+score_mode = st.session_state.get("score_mode", "continuous")
+detail_explain = st.session_state.get("detail_explain", False)
 
 
 # ---------------------------------------------------------------------------
-# Main
+# Hero + preview
 # ---------------------------------------------------------------------------
-st.header("Transmitter site ranking")
+st.markdown("## Plan your tower placement")
 st.write(
-    "Pick a RadioMapSeer map, rank candidate TX sites with the trained Coverage UNet, "
-    "inspect coverage, then ask the VLM to explain dead zones."
+    "Pick a city map. We’ll suggest the best candidate sites, show predicted coverage, "
+    "and explain weak areas in plain language."
 )
 
-if run_rank:
-    with st.spinner(f"Ranking map {map_id} (can take ~20s on CPU)..."):
+try:
+    preview = get_bytes(f"/maps/{map_id}/buildings")
+    st.image(
+        io.BytesIO(preview),
+        caption=f"City map {map_id} — buildings in dark gray",
+        width=420,
+    )
+except Exception:
+    st.info("Map preview unavailable until the API is running (with the latest code).")
+
+
+# ---------------------------------------------------------------------------
+# Plan
+# ---------------------------------------------------------------------------
+if find:
+    with st.spinner("Evaluating candidate tower sites… this can take ~20 seconds on CPU."):
         try:
-            body = {
-                "map_id": int(map_id),
-                "top_k": int(top_k),
-                "score_mode": score_mode,
-                "pred_thr": float(pred_thr),
-            }
-            result = post_json("/rank", body)
-            st.session_state["rank_result"] = result
-            st.session_state["selected_tx"] = result["best_tx_id"]
+            plan = post_json(
+                "/plan",
+                {"map_id": map_id, "top_k": how_many, "score_mode": score_mode},
+                timeout=300.0,
+            )
+            st.session_state["plan"] = plan
+            st.session_state["selected_site_idx"] = 0
+            st.session_state.pop("coverage_png", None)
+            st.session_state.pop("coverage_site", None)
             st.session_state.pop("explain_result", None)
         except Exception as e:
-            st.error(f"Rank failed: {e}")
-            st.info("Start the API first: `py -m uvicorn api.main:app --port 8000`")
+            st.error(f"Could not plan sites: {e}")
+            st.caption("Restart API after the UI rebuild: `py -m uvicorn api.main:app --port 8000`")
+            st.stop()
 
-result = st.session_state.get("rank_result")
-
-if not result:
-    st.info("Set options in the sidebar, then click **Rank sites**.")
+plan = st.session_state.get("plan")
+if not plan:
+    st.info("Choose a map, then click **Find best tower sites**.")
     st.stop()
 
-col_table, col_overlay = st.columns([1.1, 1.0], gap="large")
+sites = plan["sites"]
+selected_idx = int(st.session_state.get("selected_site_idx", 0))
+selected_idx = max(0, min(selected_idx, len(sites) - 1))
+st.session_state["selected_site_idx"] = selected_idx
 
-with col_table:
-    st.subheader(f"Map {result['map_id']} · top {result['top_k']}")
-    st.caption(
-        f"score_mode=`{result['score_mode']}` · best TX=`{result['best_tx_id']}`"
-    )
-    rows = result["ranking"]
-    st.dataframe(
-        [
-            {
-                "rank": r["rank"],
-                "tx_id": r["tx_id"],
-                "score %": round(r["score"], 2),
-                "x": r["x"],
-                "y": r["y"],
-            }
-            for r in rows
-        ],
-        use_container_width=True,
-        hide_index=True,
-    )
-    tx_options = [r["tx_id"] for r in rows]
-    selected = st.selectbox(
-        "Show coverage for TX",
-        tx_options,
-        index=tx_options.index(st.session_state.get("selected_tx", tx_options[0]))
-        if st.session_state.get("selected_tx") in tx_options
-        else 0,
-    )
-    st.session_state["selected_tx"] = selected
-    load_cov = st.button("Load coverage overlay", use_container_width=True)
 
-with col_overlay:
-    st.subheader("Predicted coverage")
-    if load_cov or st.session_state.get("coverage_tx") == selected:
-        with st.spinner("Fetching overlay..."):
+# ---------------------------------------------------------------------------
+# Results
+# ---------------------------------------------------------------------------
+st.markdown("---")
+st.markdown(f"### Recommendation for map {plan['map_id']}")
+st.success(plan.get("headline", "Sites ready."))
+
+qs = "&".join([f"mark_x={s['x']}&mark_y={s['y']}" for s in sites])
+try:
+    marked = get_bytes(f"/maps/{plan['map_id']}/buildings?{qs}")
+except Exception:
+    marked = None
+
+col_map, col_list = st.columns([1.15, 1.0], gap="large")
+
+with col_map:
+    st.markdown("#### Suggested locations")
+    if marked:
+        st.image(
+            io.BytesIO(marked),
+            caption="Colored pins = recommended sites (red = Site A / best)",
+            use_container_width=True,
+        )
+    st.caption("Dark blocks are buildings. Pins are where a tower could go.")
+
+with col_list:
+    st.markdown("#### Your options")
+    for i, s in enumerate(sites):
+        is_sel = i == selected_idx
+        quality = coverage_quality_label(float(s["score"]))
+        btn_label = f"{'● ' if is_sel else ''}{s['site_label']} — {quality}"
+        if st.button(btn_label, key=f"site_{i}", use_container_width=True):
+            st.session_state["selected_site_idx"] = i
+            st.session_state.pop("coverage_png", None)
+            st.session_state.pop("coverage_site", None)
+            st.session_state.pop("explain_result", None)
+            st.rerun()
+
+    site = sites[st.session_state["selected_site_idx"]]
+    st.metric("Selected site", site["site_label"])
+    st.write(
+        f"**Position:** ({site['x']}, {site['y']})  ·  "
+        f"**Model score:** {site['score']:.1f}  ·  {coverage_quality_label(site['score'])}"
+    )
+
+    base = plan.get("baselines") or {}
+    if base:
+        st.markdown("#### Why not guess?")
+        rows = []
+        for key in ("recommended", "map_center", "random"):
+            b = base.get(key)
+            if not b:
+                continue
+            rows.append(
+                {
+                    "Approach": b["name"],
+                    "Model score": round(b["score"], 1),
+                    "Relative": f"{b['vs_best_pct']:.0f}% of best",
+                }
+            )
+        st.dataframe(rows, hide_index=True, use_container_width=True)
+
+    gt = plan.get("gt")
+    if gt:
+        st.caption(
+            f"On ground-truth radio maps, this pick reaches about "
+            f"**{gt['pct_of_oracle']:.0f}%** of the best possible site "
+            f"({gt['recommended_gt_pct']:.1f}% vs ideal {gt['oracle_gt_pct']:.1f}% outdoor coverage)."
+        )
+
+
+# ---------------------------------------------------------------------------
+# Coverage + explain
+# ---------------------------------------------------------------------------
+st.markdown("---")
+site = sites[int(st.session_state["selected_site_idx"])]
+c1, c2 = st.columns(2, gap="large")
+
+with c1:
+    st.markdown(f"#### Coverage if you build at {site['site_label']}")
+    if st.button("Show coverage for this site", type="primary", use_container_width=True):
+        with st.spinner("Predicting coverage…"):
             try:
                 q = (
-                    f"/coverage?map_id={result['map_id']}"
-                    f"&tx_id={selected}&score_mode={result['score_mode']}"
+                    f"/coverage?map_id={plan['map_id']}"
+                    f"&tx_id={site['tx_id']}&score_mode={plan['score_mode']}"
                 )
-                if result["score_mode"] == "hard" and result.get("pred_thr") is not None:
-                    q += f"&pred_thr={result['pred_thr']}"
-                png, headers = get_bytes(q)
+                png = get_bytes(q)
                 st.session_state["coverage_png"] = png
-                st.session_state["coverage_tx"] = selected
-                st.session_state["coverage_score"] = headers.get("X-Score")
+                st.session_state["coverage_site"] = site["site_label"]
             except Exception as e:
                 st.error(f"Coverage failed: {e}")
 
     png = st.session_state.get("coverage_png")
-    if png and st.session_state.get("coverage_tx") == selected:
-        score = st.session_state.get("coverage_score")
-        st.image(
-            io.BytesIO(png),
-            caption=f"TX {selected}" + (f" · score {score}" if score else ""),
-            use_container_width=True,
-        )
-        st.caption("Grayscale = predicted gain · red mark = TX location · dark = buildings")
-    else:
-        st.info("Choose a TX and click **Load coverage overlay**.")
-
-
-# ---------------------------------------------------------------------------
-# Step 4 — Explain
-# ---------------------------------------------------------------------------
-st.divider()
-st.subheader("VLM explanation")
-st.caption(
-    "Uses gpt-6-luna by default; choose Strong for gpt-6.1-terra. "
-    "Identical asks are cached locally ($0)."
-)
-
-explain_mode = st.radio(
-    "Model route",
-    options=["auto", "strong"],
-    format_func=lambda m: (
-        "Default (gpt-6-luna)" if m == "auto" else "Strong visual (gpt-6.1-terra)"
-    ),
-    horizontal=True,
-)
-user_q = st.text_input(
-    "Optional question",
-    placeholder="e.g. Where are the worst dead zones and should I try another TX?",
-)
-run_explain = st.button("Explain this placement", use_container_width=True)
-
-if run_explain:
-    with st.spinner("Calling VLM (may take a few seconds)..."):
-        try:
-            body = {
-                "map_id": int(result["map_id"]),
-                "tx_id": int(selected),
-                "score_mode": result["score_mode"],
-                "pred_thr": float(result["pred_thr"] or 100.0),
-                "mode": "strong" if explain_mode == "strong" else "auto",
-                "prompt": user_q or None,
-                "ranking": result["ranking"],
-                "use_cache": True,
-            }
-            expl = post_json("/explain", body, timeout=180.0)
-            st.session_state["explain_result"] = expl
-        except Exception as e:
-            st.error(f"Explain failed: {e}")
-            st.info(
-                "Ensure API was restarted after Step 4, and `.env` has OPENAI_API_KEY."
-            )
-
-expl = st.session_state.get("explain_result")
-if expl:
-    badge = "cached" if expl.get("cached") else "fresh"
-    st.write(
-        f"**Model:** `{expl.get('model')}` · **{badge}** · "
-        f"{expl.get('elapsed_sec', '?')}s"
-    )
-    if expl.get("summary"):
-        st.markdown(f"**Summary.** {expl['summary']}")
-    if expl.get("why_this_site"):
-        st.markdown("**Why this site**")
-        for line in expl["why_this_site"]:
-            st.markdown(f"- {line}")
-    if expl.get("dead_zones"):
-        st.markdown("**Dead / weak zones**")
-        for line in expl["dead_zones"]:
-            st.markdown(f"- {line}")
-    if expl.get("refine_suggestion"):
-        st.info(f"Refine idea: {expl['refine_suggestion']}")
-    usage = expl.get("usage") or {}
-    if usage:
+    if png and st.session_state.get("coverage_site") == site["site_label"]:
+        st.image(io.BytesIO(png), use_container_width=True)
         st.caption(
-            f"Tokens: prompt={usage.get('prompt_tokens')} "
-            f"completion={usage.get('completion_tokens')} "
-            f"total={usage.get('total_tokens')}"
+            "Brighter free space = stronger predicted signal. "
+            "Dark blocks = buildings. Red mark = tower."
         )
+        st.write(
+            "**How to read it:** bright neighborhoods are better served; "
+            "dark streets/courtyards away from the red mark are weaker (dead zones)."
+        )
+    else:
+        st.info("Click **Show coverage for this site** to preview signal strength.")
+
+with c2:
+    st.markdown("#### Ask the AI planner")
+    st.caption("Plain-language explanation of weak areas and why this site.")
+    q = st.text_input(
+        "Your question (optional)",
+        placeholder="Where is coverage weakest, and should I try another site?",
+    )
+    if st.button("Explain this site", use_container_width=True):
+        with st.spinner("Writing explanation…"):
+            try:
+                expl = post_json(
+                    "/explain",
+                    {
+                        "map_id": plan["map_id"],
+                        "tx_id": site["tx_id"],
+                        "score_mode": plan["score_mode"],
+                        "pred_thr": float(plan.get("pred_thr") or 100.0),
+                        "mode": "strong" if detail_explain else "auto",
+                        "prompt": q
+                        or (
+                            "Explain for a city planner: where coverage is weak, "
+                            "why this tower site helps, and one refine idea."
+                        ),
+                        "ranking": plan.get("ranking"),
+                        "use_cache": True,
+                    },
+                    timeout=180.0,
+                )
+                st.session_state["explain_result"] = expl
+            except Exception as e:
+                st.error(f"Explain failed: {e}")
+                st.caption("Restart the API: `py -m uvicorn api.main:app --port 8000`")
+
+    expl = st.session_state.get("explain_result")
+    if expl:
+        if expl.get("summary"):
+            st.markdown(f"**Overview.** {expl['summary']}")
+        if expl.get("why_this_site"):
+            st.markdown("**Why this location**")
+            for line in expl["why_this_site"]:
+                st.markdown(f"- {line}")
+        if expl.get("dead_zones"):
+            st.markdown("**Weaker / dead zones**")
+            for line in expl["dead_zones"]:
+                st.markdown(f"- {line}")
+        if expl.get("refine_suggestion"):
+            st.info(f"Next step: {expl['refine_suggestion']}")
+        st.caption("saved answer" if expl.get("cached") else "new answer")

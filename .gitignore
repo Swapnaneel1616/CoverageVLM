@@ -43,3 +43,8 @@ artifacts/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Next.js
+web/node_modules/
+web/.next/
+web/.env.local
