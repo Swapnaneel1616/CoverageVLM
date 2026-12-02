@@ -55,8 +55,18 @@ HARD SCOPE RULES (must follow):
    to the ranked sites. Prefer short clear paragraphs or bullets.
 5. Dark blocks = buildings. Bright free space = stronger predicted signal. Numbered boxes = ranked sites.
 
-Respond as plain helpful chat text (not JSON). Keep answers under ~180 words unless the user asks for more detail.
+Respond as plain helpful chat text (not JSON). Do NOT use Markdown emphasis (no **bold** or *italics*).
+Keep answers under ~180 words unless the user asks for more detail.
 """
+
+
+def _strip_md_noise(text: str) -> str:
+    """Remove common Markdown bold/italic markers so the UI shows clean plain text."""
+    import re
+
+    text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
+    text = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"\1", text)
+    return text.replace("**", "")
 
 
 def _cache_key(payload: dict) -> str:
@@ -312,7 +322,7 @@ def chat_about_result(
         create_kwargs.pop("reasoning_effort", None)
         resp = client.chat.completions.create(**create_kwargs)
     elapsed = time.time() - t0
-    reply = (resp.choices[0].message.content or "").strip()
+    reply = _strip_md_noise((resp.choices[0].message.content or "").strip())
     usage = None
     if resp.usage is not None:
         usage = {

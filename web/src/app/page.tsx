@@ -3,7 +3,6 @@ import Link from "next/link";
 export default function SplashPage() {
   return (
     <main className="relative flex min-h-screen flex-col items-center justify-center overflow-hidden bg-black px-6">
-      {/* subtle monochrome atmosphere */}
       <div
         aria-hidden
         className="pointer-events-none absolute inset-0 opacity-[0.12]"
@@ -25,9 +24,9 @@ export default function SplashPage() {
         <h1 className="font-[family-name:var(--font-display)] text-5xl font-bold tracking-tight text-white sm:text-7xl md:text-8xl">
           CoverageVLM
         </h1>
-        <p className="mt-6 max-w-md text-base leading-relaxed text-white/60 sm:text-lg">
-          Rank radio tower sites on city maps, preview coverage, and explain dead
-          zones — trained model first, language second.
+        <p className="mt-6 max-w-lg text-base leading-relaxed text-white/60 sm:text-lg">
+          Pick a city map, rank tower sites with a trained Coverage UNet, preview
+          signal coverage, and ask why — model first, language second.
         </p>
         <Link
           href="/home"
@@ -35,6 +34,9 @@ export default function SplashPage() {
         >
           Get started
         </Link>
+        <p className="mt-8 text-xs tracking-wide text-white/35">
+          RadioMapSeer · ranking-aware UNet · VLM explain
+        </p>
       </div>
     </main>
   );

@@ -39,6 +39,11 @@ function LossChart({ train, val }: { train: number[]; val: number[] }) {
   );
 }
 
+function fmt(n: number | null | undefined, digits = 1) {
+  if (n == null || Number.isNaN(n)) return "—";
+  return n.toFixed(digits);
+}
+
 export function MetricsDialog() {
   const [open, setOpen] = useState(false);
   const [data, setData] = useState<TrainingMetrics | null>(null);
@@ -55,11 +60,11 @@ export function MetricsDialog() {
       .finally(() => setLoading(false));
   }, [open]);
 
+  const test = data?.test_summary;
+
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger
-        className="inline-flex h-8 items-center border border-neutral-700 bg-transparent px-3 text-sm text-white transition hover:bg-white hover:text-black"
-      >
+      <DialogTrigger className="inline-flex h-8 items-center border border-neutral-700 bg-transparent px-3 text-sm text-white transition hover:bg-white hover:text-black">
         View training metrics
       </DialogTrigger>
       <DialogContent className="max-h-[85vh] overflow-y-auto border-neutral-800 bg-neutral-950 text-white sm:max-w-2xl">
@@ -68,29 +73,57 @@ export function MetricsDialog() {
             Model training metrics
           </DialogTitle>
           <DialogDescription className="text-neutral-400">
-            From the HPC Coverage UNet run (full RadioMapSeer). This is regression L1 — not classification FP/FN.
+            Ranking-aware Coverage UNet (presentation checkpoint). Placement metrics matter
+            more than raw L1.
           </DialogDescription>
         </DialogHeader>
         {loading && <p className="text-sm text-neutral-400">Loading…</p>}
         {error && <p className="text-sm text-red-400">{error}</p>}
         {data && (
           <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
+              <div className="border border-neutral-800 p-3">
+                <div className="text-neutral-400">Test % of oracle</div>
+                <div className="text-lg font-semibold">{fmt(test?.mean_pct_opt)}%</div>
+              </div>
+              <div className="border border-neutral-800 p-3">
+                <div className="text-neutral-400">Test top-5 hit</div>
+                <div className="text-lg font-semibold">{fmt(test?.top5_hit)}%</div>
+              </div>
+              <div className="border border-neutral-800 p-3">
+                <div className="text-neutral-400">Test mean rank</div>
+                <div className="text-lg font-semibold">{fmt(test?.mean_gt_rank)}</div>
+              </div>
+              <div className="border border-neutral-800 p-3">
+                <div className="text-neutral-400">Stop metric</div>
+                <div className="text-lg font-semibold">{data.stop_metric ?? "—"}</div>
+              </div>
+            </div>
+
             <div className="grid grid-cols-3 gap-3 text-sm">
               <div className="border border-neutral-800 p-3">
                 <div className="text-neutral-400">Best val L1</div>
-                <div className="text-lg font-semibold">{data.best_val_l1?.toFixed(4)}</div>
+                <div className="text-lg font-semibold">
+                  {data.best_val_l1 != null ? data.best_val_l1.toFixed(4) : "—"}
+                </div>
               </div>
               <div className="border border-neutral-800 p-3">
                 <div className="text-neutral-400">Best epoch</div>
                 <div className="text-lg font-semibold">{data.best_epoch ?? "—"}</div>
               </div>
               <div className="border border-neutral-800 p-3">
-                <div className="text-neutral-400">Epochs ran</div>
+                <div className="text-neutral-400">Epochs logged</div>
                 <div className="text-lg font-semibold">{data.epochs_ran}</div>
               </div>
             </div>
-            <LossChart train={data.train_l1} val={data.val_l1} />
+
+            {(data.train_l1?.length ?? 0) > 1 && (
+              <LossChart train={data.train_l1} val={data.val_l1} />
+            )}
             <p className="text-xs text-neutral-400">{data.note}</p>
+            {data.checkpoint && (
+              <p className="truncate text-xs text-neutral-500">ckpt: {data.checkpoint}</p>
+            )}
             <pre className="overflow-x-auto border border-neutral-800 bg-black p-3 text-xs text-neutral-300">
               {JSON.stringify(data.config, null, 2)}
             </pre>

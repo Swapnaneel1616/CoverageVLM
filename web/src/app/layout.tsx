@@ -15,8 +15,9 @@ const sans = IBM_Plex_Sans({
 });
 
 export const metadata: Metadata = {
-  title: "CoverageVLM",
-  description: "Visual copilot for urban transmitter placement",
+  title: "CoverageVLM — Urban tower placement",
+  description:
+    "Rank radio tower sites on city maps, preview coverage, and explain dead zones.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

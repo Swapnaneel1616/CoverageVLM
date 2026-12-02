@@ -66,7 +66,19 @@ class ExplainRequest(BaseModel):
 
 class PlanRequest(BaseModel):
     map_id: int = Field(..., ge=0)
-    top_k: int = Field(3, ge=1, le=10)
+    top_k: int = Field(5, ge=1, le=10, description="Alternatives to show (single) or unused alts (multi)")
+    max_towers: int = Field(
+        1,
+        ge=1,
+        le=20,
+        description="Tower budget. 1 = single-site top-k; >1 = greedy multi until covered or budget",
+    )
+    coverage_target: float = Field(
+        70.0,
+        ge=1.0,
+        le=100.0,
+        description="Stop early when this %% of free space is covered (multi mode)",
+    )
     score_mode: Literal["hard", "continuous"] = "continuous"
     pred_thr: float = Field(100.0, ge=0, le=255)
 
@@ -103,7 +115,7 @@ app = FastAPI(
         "Rank urban TX sites with Coverage UNet; explain with VLM "
         "(gpt-6-luna / gpt-6.1-terra routing)."
     ),
-    version="0.4.0",
+    version="0.6.0",
     lifespan=lifespan,
 )
 
@@ -155,13 +167,15 @@ def rank(body: RankRequest):
 
 @app.post("/plan")
 def plan(body: PlanRequest):
-    """User-facing tower plan: top sites + baselines + optional GT context."""
+    """Tower plan: single top-k or multi-tower greedy (budget + early stop)."""
     if not service.ready:
         raise HTTPException(503, "Model not loaded — check /health")
     try:
         return service.plan(
             map_id=body.map_id,
             top_k=body.top_k,
+            max_towers=body.max_towers,
+            coverage_target=body.coverage_target,
             score_mode=body.score_mode,
             pred_thr=body.pred_thr,
         )
@@ -209,17 +223,19 @@ def training_metrics():
 @app.get("/coverage")
 def coverage(
     map_id: int = Query(..., ge=0),
-    tx_id: int = Query(..., ge=0, le=79),
+    tx_id: int | None = Query(None, ge=0, le=79),
+    tx_ids: list[int] | None = Query(None, description="Repeat for multi-tower combined coverage"),
     score_mode: Literal["hard", "continuous"] = "continuous",
     pred_thr: float = Query(100.0, ge=0, le=255),
 ):
-    """Return predicted coverage overlay PNG (TX marked in red)."""
+    """Return predicted coverage overlay PNG (single or combined max over towers)."""
     if not service.ready:
         raise HTTPException(503, "Model not loaded — check /health")
     try:
         png, meta = service.coverage_png_bytes(
             map_id=map_id,
             tx_id=tx_id,
+            tx_ids=tx_ids,
             score_mode=score_mode,
             pred_thr=pred_thr,
         )
@@ -233,6 +249,7 @@ def coverage(
     headers = {
         "X-Map-Id": str(meta["map_id"]),
         "X-Tx-Id": str(meta["tx_id"]),
+        "X-Tx-Ids": ",".join(str(t) for t in meta.get("tx_ids") or [meta["tx_id"]]),
         "X-Score": f"{meta['score']:.4f}",
         "X-Score-Mode": str(meta["score_mode"]),
     }
