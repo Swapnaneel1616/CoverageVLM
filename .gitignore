@@ -10,41 +10,73 @@
 __pycache__/
 *.py[cod]
 *$py.class
+*.so
+.Python
 .venv/
 venv/
+env/
 *.egg-info/
 .pytest_cache/
 .mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
 
 # Dataset (large — do not push)
 RadioMapSeer/
 *.zip
 archive.zip
 
-# Generated outputs
+# Generated labels / big arrays
 artifacts/
 labels/*.npy
 labels/*.npz
 labels/*.parquet
 
-# Notebooks / IDE
+# Checkpoints / run outputs
+runs/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# Notebooks / IDE / Cursor
 .ipynb_checkpoints/
 .vscode/
 .idea/
-
-
-# Checkpoints / run outputs (keep local or share separately)
-runs/
-*.pt
-artifacts/
-
+.cursor/
 
 # OS
 .DS_Store
 Thumbs.db
 desktop.ini
+ehthumbs.db
 
 # Next.js
 web/node_modules/
 web/.next/
+web/out/
 web/.env.local
+web/.env*.local
+web/tsconfig.tsbuildinfo
+web/next-env.d.ts
+
+# Logs / temp
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+*.tmp
+*.temp
+
+# PowerPoint / Office lock & temp files
+~$*
+*.tmp.pptx
+
+# Optional: generated presentation intermediates
+# (keep final PPTX + build scripts if you want them in git)
+presentation/callouts/
+presentation/charts/
+# presentation/*.pptx   # uncomment if PPTX should stay local only

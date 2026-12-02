@@ -10,23 +10,37 @@ export type Site = {
   coverage_after_pct?: number;
 };
 
+export type AltPlan = {
+  plan_id: number;
+  label: string;
+  tx_ids: number[];
+  towers_used: number;
+  coverage_pct: number;
+  coverage_curve: number[];
+  sites: Site[];
+};
+
 export type PlanResult = {
   map_id: number;
   plan_mode?: "single" | "multi";
   score_mode: string;
   pred_thr: number | null;
+  cover_thr?: number;
   num_tx: number;
   top_k: number;
   max_towers?: number;
   coverage_target?: number;
   coverage_pct?: number;
   coverage_curve?: number[];
+  coverage_note?: string;
   towers_used?: number;
   best_tx_id: number;
   selected_tx_ids?: number[];
   ranking: Omit<Site, "site_label">[];
   sites: Site[];
   alternatives?: Site[];
+  alternative_plans?: AltPlan[];
+  active_plan_id?: number;
   baselines: Record<
     string,
     { name: string; tx_id: number; score: number; x: number; y: number; vs_best_pct: number }
@@ -55,6 +69,9 @@ function normalizePlan(raw: PlanResult): PlanResult {
     towers_used: raw.towers_used ?? selected.length,
     selected_tx_ids: selected,
     alternatives: raw.alternatives ?? [],
+    alternative_plans: raw.alternative_plans ?? [],
+    active_plan_id: raw.active_plan_id ?? 0,
+    coverage_note: raw.coverage_note ?? "",
   };
 }
 

@@ -210,28 +210,42 @@ class CoverageService:
         max_towers: int,
         coverage_target: float,
         thr: float,
-        min_dist: float = 24.0,
+        min_dist: float = 56.0,
+        forced_first: int | None = None,
+        banned: set[int] | None = None,
     ) -> tuple[list[int], list[float]]:
         """
-        Greedy place towers to cover free space. Stops at target or max_towers.
-        Returns (selected_tx_ids, coverage_pct_after_each).
+        Greedy place towers to maximize NEW free-space coverage.
+        Prefers sites that light up currently uncovered free pixels and
+        enforces spatial separation so towers don't stack in one corridor.
         """
         free = buildings < 128
+        n_free = max(int(free.sum()), 1)
         combined = np.zeros(buildings.shape, dtype=np.float32)
         selected: list[int] = []
         curve: list[float] = []
-        remaining = set(range(NUM_TX))
+        banned = set(banned or ())
+        remaining = set(range(NUM_TX)) - banned
 
-        for _ in range(max_towers):
+        if forced_first is not None and forced_first in remaining:
+            selected.append(int(forced_first))
+            remaining.remove(int(forced_first))
+            combined = np.maximum(combined, preds[int(forced_first)])
+            curve.append(self._free_coverage_pct(combined, buildings, thr))
+
+        while len(selected) < max_towers:
             pct = self._free_coverage_pct(combined, buildings, thr)
             if pct >= coverage_target and selected:
                 break
 
+            uncovered = free & (combined < thr)
             best_tid = None
+            best_new_pixels = -1
             best_gain = -1.0
+
             for tid in remaining:
+                x, y = txs[tid]
                 if selected:
-                    x, y = txs[tid]
                     too_close = False
                     for sid in selected:
                         sx, sy = txs[sid]
@@ -241,23 +255,38 @@ class CoverageService:
                     if too_close:
                         continue
 
+                # Primary: how many currently uncovered free pixels this TX covers
+                new_pixels = int(((preds[tid] >= thr) & uncovered).sum())
                 cand = np.maximum(combined, preds[tid])
                 new_pct = self._free_coverage_pct(cand, buildings, thr)
-                # Prefer sites that add newly covered free pixels; break ties by score
                 gain = new_pct - pct
-                tie = 0.001 * float(scores[tid])
-                if gain + tie > best_gain:
-                    best_gain = gain + tie
+                # Rank by new pixels, then gain, then site score
+                key = (new_pixels, gain, float(scores[tid]))
+                best_key = (best_new_pixels, best_gain, -1.0)
+                if key > best_key:
+                    best_new_pixels = new_pixels
+                    best_gain = gain
                     best_tid = tid
 
-            # If distance filter blocked everyone, fall back to best score among remaining
-            if best_tid is None:
-                best_tid = max(remaining, key=lambda t: float(scores[t]))
-                cand = np.maximum(combined, preds[best_tid])
-                best_gain = self._free_coverage_pct(cand, buildings, thr) - pct
+            # Relax distance if nothing left (keep uncovered-pixel objective)
+            if best_tid is None and remaining:
+                for tid in remaining:
+                    uncovered = free & (combined < thr)
+                    new_pixels = int(((preds[tid] >= thr) & uncovered).sum())
+                    cand = np.maximum(combined, preds[tid])
+                    gain = self._free_coverage_pct(cand, buildings, thr) - pct
+                    key = (new_pixels, gain, float(scores[tid]))
+                    best_key = (best_new_pixels, best_gain, -1.0)
+                    if key > best_key:
+                        best_new_pixels = new_pixels
+                        best_gain = gain
+                        best_tid = tid
 
-            # Stop if another tower barely helps and we already have ≥1
-            if selected and best_gain < 0.5:
+            if best_tid is None:
+                break
+
+            # Stop if another tower adds almost no new free coverage
+            if selected and best_new_pixels < max(8, int(0.002 * n_free)) and best_gain < 0.75:
                 break
 
             selected.append(int(best_tid))
@@ -269,6 +298,123 @@ class CoverageService:
                 break
 
         return selected, curve
+
+    def _multi_plan_payload(
+        self,
+        selected_ids: list[int],
+        coverage_curve: list[float],
+        pred_scores: np.ndarray,
+        txs: list,
+        label: str,
+        plan_id: int,
+    ) -> dict:
+        coverage_pct = float(coverage_curve[-1]) if coverage_curve else 0.0
+        sites = []
+        for i, tid in enumerate(selected_ids):
+            tid = int(tid)
+            sites.append(
+                {
+                    "rank": i + 1,
+                    "tx_id": tid,
+                    "score": float(pred_scores[tid]),
+                    "x": int(txs[tid][0]),
+                    "y": int(txs[tid][1]),
+                    "site_label": f"Tower #{i + 1}",
+                    "coverage_after_pct": float(coverage_curve[i])
+                    if i < len(coverage_curve)
+                    else coverage_pct,
+                }
+            )
+        return {
+            "plan_id": plan_id,
+            "label": label,
+            "tx_ids": [int(t) for t in selected_ids],
+            "towers_used": len(selected_ids),
+            "coverage_pct": coverage_pct,
+            "coverage_curve": [float(x) for x in coverage_curve],
+            "sites": sites,
+        }
+
+    def _alternative_multi_plans(
+        self,
+        preds: np.ndarray,
+        scores: np.ndarray,
+        txs: list,
+        buildings: np.ndarray,
+        max_towers: int,
+        coverage_target: float,
+        thr: float,
+        top_k: int,
+    ) -> list[dict]:
+        """
+        Build up to top_k distinct multi-tower plans by seeding greedy with
+        different strong first towers (maximize coverage diversity).
+        """
+        # Rank TX by standalone free-space coverage under the same gate
+        solo = [
+            (int(t), self._free_coverage_pct(preds[t], buildings, thr))
+            for t in range(NUM_TX)
+        ]
+        solo.sort(key=lambda x: (-x[1], -float(scores[x[0]])))
+        seeds = [t for t, _ in solo[: max(top_k * 3, 12)]]
+
+        plans: list[dict] = []
+        seen: set[frozenset[int]] = set()
+
+        # Default greedy (no forced first)
+        ids, curve = self._greedy_multi_tower(
+            preds, scores, txs, buildings, max_towers, coverage_target, thr
+        )
+        if ids:
+            key = frozenset(ids)
+            seen.add(key)
+            plans.append(
+                self._multi_plan_payload(
+                    ids, curve, scores, txs, "Plan A (recommended)", 0
+                )
+            )
+
+        for seed in seeds:
+            if len(plans) >= top_k:
+                break
+            ids, curve = self._greedy_multi_tower(
+                preds,
+                scores,
+                txs,
+                buildings,
+                max_towers,
+                coverage_target,
+                thr,
+                forced_first=seed,
+            )
+            if not ids:
+                continue
+            key = frozenset(ids)
+            if key in seen:
+                continue
+            # Prefer plans that differ in at least one tower from recommended
+            seen.add(key)
+            letter = chr(ord("A") + len(plans))
+            plans.append(
+                self._multi_plan_payload(
+                    ids,
+                    curve,
+                    scores,
+                    txs,
+                    f"Plan {letter}",
+                    len(plans),
+                )
+            )
+
+        # Best coverage first = recommended Plan A
+        out = sorted(plans, key=lambda p: (-p["coverage_pct"], p["towers_used"]))
+        for i, p in enumerate(out[:top_k]):
+            p["plan_id"] = i
+            if i == 0:
+                p["label"] = "Plan A (recommended)"
+            else:
+                p["label"] = f"Plan {chr(ord('A') + i)}"
+        return out[:top_k]
 
     def coverage_png_bytes(
         self,
@@ -404,9 +550,10 @@ class CoverageService:
         plan_mode = "single" if max_towers == 1 else "multi"
         coverage_curve: list[float] = []
         alternatives: list[dict] = []
-        # Soft UNet maps rarely exceed thr=100 on most free pixels; for "map covered"
-        # planning use a gentler gate in continuous mode so early-stop can fire.
-        cover_thr = float(thr) if mode == "hard" else float(min(thr, 70.0))
+        alternative_plans: list[dict] = []
+        # Continuous mode: gate below raw thr=100 (UNet is soft), but not so low
+        # that "100% covered" becomes meaningless.
+        cover_thr = float(thr) if mode == "hard" else float(min(thr, 85.0))
 
         if plan_mode == "single":
             selected_ids = [int(order[0])]
@@ -420,10 +567,23 @@ class CoverageService:
                 f"Best place for 1 tower: {sites[0]['site_label']} "
                 f"near ({sites[0]['x']}, {sites[0]['y']})"
             )
-            # In single mode, sites ARE the alternatives list (top-k)
             alternatives = sites[1:]
+            alternative_plans = [
+                {
+                    "plan_id": i,
+                    "label": f"Site option #{i + 1}",
+                    "tx_ids": [int(s["tx_id"])],
+                    "towers_used": 1,
+                    "coverage_pct": self._free_coverage_pct(
+                        preds[int(s["tx_id"])], buildings, cover_thr
+                    ),
+                    "coverage_curve": [],
+                    "sites": [s],
+                }
+                for i, s in enumerate(sites)
+            ]
         else:
-            selected_ids, coverage_curve = self._greedy_multi_tower(
+            alternative_plans = self._alternative_multi_plans(
                 preds=preds,
                 scores=pred_scores,
                 txs=txs,
@@ -431,23 +591,48 @@ class CoverageService:
                 max_towers=max_towers,
                 coverage_target=coverage_target,
                 thr=cover_thr,
+                top_k=top_k,
             )
-            coverage_pct = coverage_curve[-1] if coverage_curve else 0.0
-            ranking = [_row(tid, i + 1) for i, tid in enumerate(selected_ids)]
-            sites = [
+            if not alternative_plans:
+                selected_ids, coverage_curve = self._greedy_multi_tower(
+                    preds,
+                    pred_scores,
+                    txs,
+                    buildings,
+                    max_towers,
+                    coverage_target,
+                    cover_thr,
+                )
+                alternative_plans = [
+                    self._multi_plan_payload(
+                        selected_ids,
+                        coverage_curve,
+                        pred_scores,
+                        txs,
+                        "Plan A (recommended)",
+                        0,
+                    )
+                ]
+            best = alternative_plans[0]
+            selected_ids = [int(t) for t in best["tx_ids"]]
+            coverage_curve = list(best["coverage_curve"])
+            coverage_pct = float(best["coverage_pct"])
+            sites = list(best["sites"])
+            ranking = [
                 {
-                    **r,
-                    "site_label": f"Tower #{r['rank']}",
-                    "coverage_after_pct": float(coverage_curve[i])
-                    if i < len(coverage_curve)
-                    else coverage_pct,
+                    "rank": s["rank"],
+                    "tx_id": s["tx_id"],
+                    "score": s["score"],
+                    "x": s["x"],
+                    "y": s["y"],
                 }
-                for i, r in enumerate(ranking)
+                for s in sites
             ]
+            # Keep leftover singles as secondary hints (not the main alternatives UX)
             selected_set = set(selected_ids)
             alt_ids = [int(t) for t in order if int(t) not in selected_set][:top_k]
             alternatives = [
-                {**_row(tid, i + 1), "site_label": f"Alt #{i + 1}"}
+                {**_row(tid, i + 1), "site_label": f"Unused site #{i + 1}"}
                 for i, tid in enumerate(alt_ids)
             ]
             n = len(selected_ids)
@@ -458,8 +643,9 @@ class CoverageService:
             )
             headline = (
                 f"Recommended {n} tower{'s' if n != 1 else ''} "
-                f"(max {max_towers}) — ~{coverage_pct:.0f}% free-space coverage "
-                f"(stopped: {stopped})"
+                f"(max {max_towers}) — ~{coverage_pct:.0f}% free space ≥ gate "
+                f"{cover_thr:.0f} (stopped: {stopped}). "
+                f"{len(alternative_plans)} plan option(s) available."
             )
 
         baselines = {
@@ -508,9 +694,15 @@ class CoverageService:
             "ranking": ranking,
             "sites": sites,
             "alternatives": alternatives,
+            "alternative_plans": alternative_plans,
+            "active_plan_id": 0,
             "baselines": baselines,
             "gt": gt_info,
             "headline": headline,
+            "coverage_note": (
+                f"Coverage % = share of free (non-building) pixels with predicted "
+                f"signal ≥ {cover_thr:.0f}/255. Combined plans use pixel-wise max."
+            ),
         }
 
     @staticmethod
